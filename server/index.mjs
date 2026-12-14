@@ -25,9 +25,20 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 /** @type {Set<import('ws').WebSocket>} */
 const allClients = new Set();
-/** @type {Array<{ ws: import('ws').WebSocket, name: string, skin: string }>} */
+/** @type {Array<{ ws: import('ws').WebSocket, name: string, skin: string, elo: number }>} */
 const matchQueue = [];
-/** @type {Map<string, { code: string, white: { ws: import('ws').WebSocket, name: string, skin: string }, black: { ws: import('ws').WebSocket, name: string, skin: string } | null, turn: 'w' | 'b', rematchVotes: Set<import('ws').WebSocket> }>} */
+/**
+ * @type {Map<string, {
+ *   code: string,
+ *   roomName: string,
+ *   isPublic: boolean,
+ *   createdAt: number,
+ *   white: { ws: import('ws').WebSocket, name: string, skin: string, elo: number },
+ *   black: { ws: import('ws').WebSocket, name: string, skin: string, elo: number } | null,
+ *   turn: 'w' | 'b',
+ *   rematchVotes: Set<import('ws').WebSocket>
+ * }>}
+ */
 const rooms = new Map();
 /** @type {Map<import('ws').WebSocket, string>} */
 const clientRoom = new Map();
@@ -38,13 +49,42 @@ function safeSend(ws, payload) {
   }
 }
 
-function broadcastLobbyStats() {
-  const payload = {
+function getPublicRoomList() {
+  const list = [];
+  for (const r of rooms.values()) {
+    if (!r.isPublic) continue;
+    list.push({
+      code: r.code,
+      roomName: r.roomName,
+      hostName: r.white.name,
+      hostSkin: r.white.skin,
+      hostElo: r.white.elo || 1000,
+      guestName: r.black ? r.black.name : null,
+      playersCount: r.black ? 2 : 1,
+      status: r.black ? 'playing' : 'waiting',
+      createdAt: r.createdAt,
+    });
+  }
+  // Waiting rooms first, newest first
+  list.sort((a, b) => {
+    if (a.status !== b.status) return a.status === 'waiting' ? -1 : 1;
+    return b.createdAt - a.createdAt;
+  });
+  return list.slice(0, 30);
+}
+
+function makeLobbyStatsPayload() {
+  return {
     type: 'lobby_stats',
     onlinePlayers: allClients.size,
     waitingCount: matchQueue.length,
     activeRooms: rooms.size,
+    rooms: getPublicRoomList(),
   };
+}
+
+function broadcastLobbyStats() {
+  const payload = makeLobbyStatsPayload();
   for (const ws of allClients) safeSend(ws, payload);
 }
 
@@ -88,10 +128,20 @@ function sanitizeName(raw) {
   return s || `Kỳ Thủ ${Math.floor(100 + Math.random() * 899)}`;
 }
 
+function sanitizeRoomName(raw, hostName) {
+  const s = String(raw || '').trim().slice(0, 28);
+  return s || `Phòng của ${hostName}`;
+}
+
 function sanitizeSkin(raw) {
   const allowed = new Set(['classic', 'japan', 'england', 'rome', 'china', 'egypt']);
   const s = String(raw || 'classic');
   return allowed.has(s) ? s : 'classic';
+}
+
+function sanitizeElo(raw) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(600, Math.min(3000, Math.round(n))) : 1000;
 }
 
 function startRoomMatch(room) {
@@ -101,8 +151,9 @@ function startRoomMatch(room) {
   const base = {
     type: 'match_start',
     roomCode: room.code,
-    white: { name: room.white.name, skin: room.white.skin },
-    black: { name: room.black.name, skin: room.black.skin },
+    roomName: room.roomName,
+    white: { name: room.white.name, skin: room.white.skin, elo: room.white.elo },
+    black: { name: room.black.name, skin: room.black.skin, elo: room.black.elo },
   };
   safeSend(room.white.ws, { ...base, color: 'w' });
   safeSend(room.black.ws, { ...base, color: 'b' });
@@ -119,6 +170,7 @@ const server = http.createServer((req, res) => {
         onlinePlayers: allClients.size,
         waitingCount: matchQueue.length,
         activeRooms: rooms.size,
+        openWaitingRooms: getPublicRoomList().filter((r) => r.status === 'waiting').length,
       })
     );
     return;
@@ -173,21 +225,36 @@ wss.on('connection', (ws) => {
     }
     if (!msg || typeof msg.type !== 'string') return;
 
+    if (msg.type === 'get_rooms') {
+      safeSend(ws, makeLobbyStatsPayload());
+      return;
+    }
+
     if (msg.type === 'quick_match') {
       removeFromQueue(ws);
       leaveCurrentRoom(ws, true);
       const name = sanitizeName(msg.name);
       const skin = sanitizeSkin(msg.skin);
+      const elo = sanitizeElo(msg.elo);
 
-      // Find first living waiting opponent
+      // 1) Pair with anyone waiting in quick-match queue
       while (matchQueue.length > 0) {
         const opp = matchQueue.shift();
         if (opp && opp.ws !== ws && opp.ws.readyState === 1) {
           const code = generateRoomCode();
           const swap = Math.random() < 0.5;
-          const white = swap ? { ws, name, skin } : opp;
-          const black = swap ? opp : { ws, name, skin };
-          const room = { code, white, black, turn: 'w', rematchVotes: new Set() };
+          const white = swap ? { ws, name, skin, elo } : opp;
+          const black = swap ? opp : { ws, name, skin, elo };
+          const room = {
+            code,
+            roomName: `Rank ${white.name} vs ${black.name}`,
+            isPublic: true,
+            createdAt: Date.now(),
+            white,
+            black,
+            turn: 'w',
+            rematchVotes: new Set(),
+          };
           rooms.set(code, room);
           clientRoom.set(white.ws, code);
           clientRoom.set(black.ws, code);
@@ -197,7 +264,18 @@ wss.on('connection', (ws) => {
         }
       }
 
-      matchQueue.push({ ws, name, skin });
+      // 2) Or join an open public waiting room immediately!
+      for (const room of rooms.values()) {
+        if (room.isPublic && room.black === null && room.white.ws !== ws && room.white.ws.readyState === 1) {
+          room.black = { ws, name, skin, elo };
+          clientRoom.set(ws, room.code);
+          startRoomMatch(room);
+          broadcastLobbyStats();
+          return;
+        }
+      }
+
+      matchQueue.push({ ws, name, skin, elo });
       safeSend(ws, { type: 'queue_waiting' });
       broadcastLobbyStats();
       return;
@@ -213,16 +291,22 @@ wss.on('connection', (ws) => {
       removeFromQueue(ws);
       leaveCurrentRoom(ws, true);
       const code = generateRoomCode();
+      const hostName = sanitizeName(msg.name);
+      const roomName = sanitizeRoomName(msg.roomName, hostName);
+      const isPublic = msg.isPublic !== false;
       const room = {
         code,
-        white: { ws, name: sanitizeName(msg.name), skin: sanitizeSkin(msg.skin) },
+        roomName,
+        isPublic,
+        createdAt: Date.now(),
+        white: { ws, name: hostName, skin: sanitizeSkin(msg.skin), elo: sanitizeElo(msg.elo) },
         black: null,
         turn: 'w',
         rematchVotes: new Set(),
       };
       rooms.set(code, room);
       clientRoom.set(ws, code);
-      safeSend(ws, { type: 'room_created', roomCode: code });
+      safeSend(ws, { type: 'room_created', roomCode: code, roomName, isPublic });
       broadcastLobbyStats();
       return;
     }
@@ -235,11 +319,17 @@ wss.on('connection', (ws) => {
       if (!room || room.black !== null || room.white.ws === ws) {
         safeSend(ws, {
           type: 'error_msg',
-          message: 'Mã phòng không tồn tại hoặc phòng đã đủ 2 người!',
+          message: 'Phòng không tồn tại hoặc đã đủ 2 kỳ thủ!',
         });
+        safeSend(ws, makeLobbyStatsPayload());
         return;
       }
-      room.black = { ws, name: sanitizeName(msg.name), skin: sanitizeSkin(msg.skin) };
+      room.black = {
+        ws,
+        name: sanitizeName(msg.name),
+        skin: sanitizeSkin(msg.skin),
+        elo: sanitizeElo(msg.elo),
+      };
       clientRoom.set(ws, code);
       startRoomMatch(room);
       broadcastLobbyStats();
@@ -290,11 +380,11 @@ wss.on('connection', (ws) => {
       room.rematchVotes.add(ws);
       const oppWs = room.white.ws === ws ? room.black.ws : room.white.ws;
       if (room.rematchVotes.size >= 2) {
-        // Swap White <-> Black for fair rematch!
         const prevWhite = room.white;
         room.white = room.black;
         room.black = prevWhite;
         startRoomMatch(room);
+        broadcastLobbyStats();
       } else {
         safeSend(oppWs, { type: 'rematch_offered' });
       }
@@ -316,7 +406,6 @@ wss.on('connection', (ws) => {
   });
 });
 
-// 25-second ping heartbeat keeps WebSocket connections alive over mobile 4G & reverse proxies
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
     if (ws.isAlive === false) {

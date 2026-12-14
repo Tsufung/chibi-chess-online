@@ -5,10 +5,23 @@ import type { ChessMove } from '../engine/chessEngine';
 export interface OnlinePlayerMeta {
   name: string;
   skin: ChessSkinId;
+  elo?: number;
+}
+
+export interface PublicRoomItem {
+  code: string;
+  roomName: string;
+  hostName: string;
+  hostSkin: ChessSkinId;
+  hostElo: number;
+  guestName: string | null;
+  playersCount: number;
+  status: 'waiting' | 'playing';
 }
 
 export interface MatchStartPayload {
   roomCode: string;
+  roomName?: string;
   color: PieceColor;
   white: OnlinePlayerMeta;
   black: OnlinePlayerMeta;
@@ -18,13 +31,14 @@ export interface LobbyStatsPayload {
   onlinePlayers: number;
   waitingCount: number;
   activeRooms: number;
+  rooms: PublicRoomItem[];
 }
 
 export interface OnlineClientEvents {
   onConnectionChange: (connected: boolean) => void;
   onLobbyStats: (stats: LobbyStatsPayload) => void;
   onQueueWaiting: () => void;
-  onRoomCreated: (roomCode: string) => void;
+  onRoomCreated: (roomCode: string, roomName: string) => void;
   onMatchStart: (payload: MatchStartPayload) => void;
   onOpponentMove: (move: ChessMove, promoChoice: PieceType) => void;
   onOpponentEmote: (text: string) => void;
@@ -83,17 +97,19 @@ export class OnlineChessClient {
               onlinePlayers: Number(msg.onlinePlayers || 1),
               waitingCount: Number(msg.waitingCount || 0),
               activeRooms: Number(msg.activeRooms || 0),
+              rooms: Array.isArray(msg.rooms) ? (msg.rooms as PublicRoomItem[]) : [],
             });
             break;
           case 'queue_waiting':
             this.events.onQueueWaiting();
             break;
           case 'room_created':
-            this.events.onRoomCreated(String(msg.roomCode || ''));
+            this.events.onRoomCreated(String(msg.roomCode || ''), String(msg.roomName || ''));
             break;
           case 'match_start':
             this.events.onMatchStart({
               roomCode: String(msg.roomCode || ''),
+              roomName: String(msg.roomName || ''),
               color: (msg.color === 'b' ? 'b' : 'w') as PieceColor,
               white: msg.white as OnlinePlayerMeta,
               black: msg.black as OnlinePlayerMeta,
@@ -157,20 +173,24 @@ export class OnlineChessClient {
     this.connect();
   }
 
-  public quickMatch(name: string, skin: ChessSkinId): void {
-    this.send({ type: 'quick_match', name, skin });
+  public requestRooms(): void {
+    this.send({ type: 'get_rooms' });
+  }
+
+  public quickMatch(name: string, skin: ChessSkinId, elo: number): void {
+    this.send({ type: 'quick_match', name, skin, elo });
   }
 
   public cancelQueue(): void {
     this.send({ type: 'cancel_queue' });
   }
 
-  public createRoom(name: string, skin: ChessSkinId): void {
-    this.send({ type: 'create_room', name, skin });
+  public createRoom(name: string, roomName: string, skin: ChessSkinId, elo: number): void {
+    this.send({ type: 'create_room', name, roomName, skin, elo, isPublic: true });
   }
 
-  public joinRoom(roomCode: string, name: string, skin: ChessSkinId): void {
-    this.send({ type: 'join_room', roomCode: roomCode.trim().toUpperCase(), name, skin });
+  public joinRoom(roomCode: string, name: string, skin: ChessSkinId, elo: number): void {
+    this.send({ type: 'join_room', roomCode: roomCode.trim().toUpperCase(), name, skin, elo });
   }
 
   public sendMove(move: ChessMove, promoChoice: PieceType = 'q'): void {

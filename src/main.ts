@@ -5,7 +5,7 @@ import { ChessEngine, ChessMove, MoveResult, SquareCoord } from './engine/chessE
 import { SoundEngine } from './audio/soundEngine';
 import { CameraPreset, ChessSceneController } from './scene/sceneController';
 import { PieceUserData } from './scene/chibiBuilder';
-import { MatchStartPayload, OnlineChessClient } from './net/onlineClient';
+import { MatchStartPayload, OnlineChessClient, PublicRoomItem } from './net/onlineClient';
 
 type MatchKind = 'online' | 'ai';
 type AppScreen = 'lobby' | 'playing';
@@ -37,6 +37,14 @@ const CAMERA_CYCLE: { preset: CameraPreset; label: string }[] = [
   { preset: 'top', label: '🦅 Toàn Cảnh' },
 ];
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 class ChibiChessOnlineApp {
   private engine = new ChessEngine();
   private sound = new SoundEngine();
@@ -46,12 +54,16 @@ class ChibiChessOnlineApp {
   private profile: OnlineProfile = this.loadProfile();
   private screen: AppScreen = 'lobby';
   private matchKind: MatchKind = 'online';
+  private aiDepth = 2;
+  private aiBlunder = 0.08;
   private myColor: PieceColor = 'w';
   private whiteName = 'Quân Trắng';
   private blackName = 'Quân Đen';
   private whiteSkin: ChessSkinId = 'classic';
   private blackSkin: ChessSkinId = 'classic';
   private activeRoomCode = '';
+  private activeRoomName = '';
+  private publicRooms: PublicRoomItem[] = [];
 
   private whiteClock = RAPID_SECONDS;
   private blackClock = RAPID_SECONDS;
@@ -68,6 +80,8 @@ class ChibiChessOnlineApp {
   // DOM elements
   private lobbyScreen!: HTMLElement;
   private gameHud!: HTMLElement;
+  private createRoomModal!: HTMLElement;
+  private botRoomModal!: HTMLElement;
   private queueModal!: HTMLElement;
   private roomHostModal!: HTMLElement;
   private pauseModal!: HTMLElement;
@@ -82,10 +96,13 @@ class ChibiChessOnlineApp {
   private liveCountText!: HTMLElement;
   private eloTagText!: HTMLElement;
   private nickInput!: HTMLInputElement;
+  private roomNameInput!: HTMLInputElement;
   private joinCodeInput!: HTMLInputElement;
+  private publicRoomListEl!: HTMLElement;
   private skinBarName!: HTMLElement;
   private skinBarCoins!: HTMLElement;
   private hostRoomCodeDisplay!: HTMLElement;
+  private hostRoomTitleDisplay!: HTMLElement;
 
   private hudRoomTag!: HTMLElement;
   private chipWhite!: HTMLElement;
@@ -120,13 +137,19 @@ class ChibiChessOnlineApp {
       onConnectionChange: (ok) => this.updateConnectionBadge(ok),
       onLobbyStats: (stats) => {
         this.liveDot.classList.remove('offline');
-        this.liveCountText.textContent = `${stats.onlinePlayers} kỳ thủ online • ${stats.activeRooms} bàn đấu`;
+        const waitingRooms = stats.rooms.filter((r) => r.status === 'waiting').length;
+        this.liveCountText.textContent = `${stats.onlinePlayers} online • ${waitingRooms} phòng chờ • ${stats.activeRooms} bàn`;
+        this.publicRooms = stats.rooms;
+        this.renderPublicRoomList();
       },
       onQueueWaiting: () => {
         this.queueModal.classList.add('open');
       },
-      onRoomCreated: (code) => {
+      onRoomCreated: (code, roomName) => {
         this.activeRoomCode = code;
+        this.activeRoomName = roomName;
+        this.createRoomModal.classList.remove('open');
+        this.hostRoomTitleDisplay.textContent = `🏠 ${roomName}`;
         this.hostRoomCodeDisplay.textContent = code;
         this.roomHostModal.classList.add('open');
       },
@@ -144,7 +167,7 @@ class ChibiChessOnlineApp {
       },
       onOpponentLeft: () => {
         if (this.screen === 'playing' && !this.isGameOver) {
-          this.finishMatch('win', 'Đối thủ đã thoát phòng — Bạn thắng!');
+          this.finishMatch('win', 'Đối thủ đã rời phòng — Bạn thắng!');
         } else if (this.screen === 'playing') {
           this.showToast('⚠️ Đối thủ đã rời phòng.');
         }
@@ -199,7 +222,7 @@ class ChibiChessOnlineApp {
     try {
       localStorage.setItem(SAVE_KEY, JSON.stringify(this.profile));
     } catch {
-      // Ignore storage quota errors
+      // Ignore storage errors
     }
   }
 
@@ -232,7 +255,7 @@ class ChibiChessOnlineApp {
       const cleanUrl = `${window.location.origin}${window.location.pathname}`;
       window.history.replaceState({}, document.title, cleanUrl);
       setTimeout(() => {
-        this.net.joinRoom(room, this.getCleanNickname(), this.profile.activeSkin);
+        this.net.joinRoom(room, this.getCleanNickname(), this.profile.activeSkin, this.profile.elo);
       }, 350);
     }
   }
@@ -240,9 +263,10 @@ class ChibiChessOnlineApp {
   private updateConnectionBadge(connected: boolean): void {
     if (connected) {
       this.liveDot.classList.remove('offline');
+      this.net.requestRooms();
     } else {
       this.liveDot.classList.add('offline');
-      this.liveCountText.textContent = 'Đang kết nối máy chủ Online...';
+      this.liveCountText.textContent = 'Đang kết nối Cloud Server...';
     }
   }
 
@@ -265,12 +289,12 @@ class ChibiChessOnlineApp {
       <div id="lobby-screen" class="lobby-backdrop">
         <div class="lobby-card">
           <div class="lobby-top-row">
-            <div class="lobby-badge">🌐 ĐẤU TRƯỜNG ONLINE THỜI GIAN THỰC</div>
+            <div class="lobby-badge">🌐 CLOUD SERVER ONLINE (ĐA THIẾT BỊ • ĐA IP)</div>
             <button id="btn-lobby-sound" class="icon-circle-btn" title="Âm thanh">🔊</button>
           </div>
 
           <h1 class="lobby-title">ĐẠI CHIẾN CỜ VUA 3D</h1>
-          <p class="lobby-subtitle">Ghép trận Online toàn cầu hoặc tạo mã phòng đấu với bạn bè qua 4G / Wi-Fi!</p>
+          <p class="lobby-subtitle">Tạo phòng đặt tên trực tuyến — người chơi ở điện thoại / máy tính khác (4G hoặc Wi-Fi khác) thấy phòng là vào đấu ngay!</p>
 
           <div class="online-live-bar">
             <div><span id="live-dot" class="online-dot"></span><span id="live-count-text">Đang kết nối máy chủ...</span></div>
@@ -278,7 +302,7 @@ class ChibiChessOnlineApp {
           </div>
 
           <div class="nick-row">
-            <input id="nick-input" class="nick-input" type="text" maxlength="20" placeholder="Nhập biệt danh kỳ thủ..." />
+            <input id="nick-input" class="nick-input" type="text" maxlength="20" placeholder="Đặt tên kỳ thủ của bạn..." />
           </div>
 
           <!-- EQUIPPED SKIN BAR (LOBBY ONLY — ZERO SKIN UI IN MATCH!) -->
@@ -291,14 +315,27 @@ class ChibiChessOnlineApp {
             <button id="btn-open-skins" class="hud-btn secondary skin-open-btn">🎭 Kho Skin</button>
           </div>
 
-          <div class="online-actions-grid">
-            <button id="btn-quick-match" class="cta-play-btn">⚡ GHÉP TRẬN NHANH ONLINE</button>
-            <button id="btn-create-room" class="hud-btn studio" style="padding: 12px 14px; font-size: 14px;">🏠 TẠO PHÒNG ĐẤU BẠN BÈ</button>
-            <div class="room-join-row">
-              <input id="join-code-input" class="room-code-input" type="text" maxlength="6" placeholder="MÃ 4 SỐ" />
-              <button id="btn-join-room" class="hud-btn" style="font-size: 13.5px;">🔑 VÀO PHÒNG</button>
+          <!-- LIVE PUBLIC ROOM BROWSER -->
+          <div class="room-browser-box">
+            <div class="room-browser-header">
+              <span>📋 SẢNH PHÒNG ONLINE ĐANG MỞ</span>
+              <button id="btn-refresh-rooms" class="room-refresh-btn">🔄 Làm mới</button>
             </div>
-            <button id="btn-practice-ai" class="hud-btn secondary" style="padding: 11px 14px;">🤖 Đấu Tập Với Máy (Offline)</button>
+            <div id="public-room-list" class="room-list-scroll">
+              <div class="room-empty-hint">Đang tải danh sách phòng từ Cloud Server...</div>
+            </div>
+          </div>
+
+          <div class="online-actions-grid">
+            <div style="display:flex;gap:8px;">
+              <button id="btn-open-create-room" class="cta-play-btn" style="flex:1.15;padding:12px 10px;font-size:13.5px;">➕ TẠO PHÒNG ONLINE</button>
+              <button id="btn-quick-match" class="hud-btn studio" style="flex:1;padding:12px 10px;font-size:13.5px;">⚡ GHÉP RANK NHANH</button>
+            </div>
+            <div class="room-join-row">
+              <input id="join-code-input" class="room-code-input" type="text" maxlength="6" placeholder="MÃ PHÒNG" />
+              <button id="btn-join-room" class="hud-btn" style="font-size: 13px;">🔑 VÀO BẰNG MÃ</button>
+              <button id="btn-open-bot-modal" class="hud-btn secondary" style="font-size: 13px;">🤖 PHÒNG ĐẤU BOT</button>
+            </div>
           </div>
         </div>
       </div>
@@ -351,26 +388,55 @@ class ChibiChessOnlineApp {
       <div id="floating-toast" class="floating-toast"></div>
       <div id="piece-tooltip"></div>
 
+      <!-- CREATE NAMED ROOM MODAL -->
+      <div id="create-room-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-title">➕ Tạo Phòng Cờ Online Mới</div>
+          <div class="modal-desc">Đặt tên phòng để kỳ thủ ở máy khác / địa chỉ IP khác thấy trên Sảnh Online và bấm vào thi đấu:</div>
+          <div style="margin-bottom:14px;">
+            <input id="room-name-input" class="nick-input" style="width:100%;" type="text" maxlength="28" placeholder="VD: Phòng giao lưu cao thủ..." />
+          </div>
+          <div class="modal-stack">
+            <button id="btn-confirm-create-room" class="hud-btn">🚀 Mở Phòng Công Khai Trên Server</button>
+            <button id="btn-close-create-room" class="hud-btn secondary">Đóng</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- BOT PRACTICE ROOM MODAL -->
+      <div id="bot-room-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-title">🤖 Tạo Bàn Đấu Với Bot AI</div>
+          <div class="modal-desc">Chọn cấp độ Bot Chiến Thuật để luyện cờ và tích Xu mở khóa Skin:</div>
+          <div class="modal-stack">
+            <button class="hud-btn secondary" data-bot-lv="1">🌱 Bot Tập Sự (Nhẹ nhàng • +30 Xu)</button>
+            <button class="hud-btn" data-bot-lv="2">⚔️ Bot Chiến Thuật (Chuẩn • +45 Xu)</button>
+            <button class="hud-btn studio" data-bot-lv="3">👑 Bot Đại Kiện Tướng (Khó • +70 Xu)</button>
+            <button id="btn-close-bot-modal" class="hud-btn secondary">Đóng</button>
+          </div>
+        </div>
+      </div>
+
       <!-- QUICK MATCHMAKING QUEUE MODAL -->
       <div id="queue-modal" class="modal-backdrop">
         <div class="modal-card">
-          <div class="modal-title">⚡ Đang Tìm Đối Thủ Online</div>
+          <div class="modal-title">⚡ Đang Tìm Kỳ Thủ Online</div>
           <div class="spinner-ring"></div>
-          <div class="modal-desc">Hệ thống đang ghép bạn với kỳ thủ đang trực tuyến...<br/>(Mở thêm 1 tab hoặc gửi link cho bạn bè để đấu ngay!)</div>
+          <div class="modal-desc">Máy chủ Cloud đang ghép bạn với kỳ thủ trực tuyến từ thiết bị khác...</div>
           <div class="modal-stack">
             <button id="btn-cancel-queue" class="hud-btn secondary">✕ Hủy Tìm Trận</button>
           </div>
         </div>
       </div>
 
-      <!-- PRIVATE ROOM HOST MODAL -->
+      <!-- WAITING ROOM HOST MODAL -->
       <div id="room-host-modal" class="modal-backdrop">
         <div class="modal-card">
-          <div class="modal-title">🏠 Phòng Đấu Đã Tạo!</div>
-          <div class="modal-desc">Gửi mã phòng 4 ký tự hoặc bấm Copy Link mời bạn bè vào chiến ngay:</div>
+          <div id="host-room-title" class="modal-title">🏠 Phòng Đã Mở!</div>
+          <div class="modal-desc">✅ Phòng của bạn đang hiện trực tiếp trên <b>Sảnh Phòng Online</b>! Người chơi ở điện thoại / máy tính khác (4G hoặc Wi-Fi khác) bấm <b>Vào Chơi</b> hoặc nhập mã dưới đây là trận đấu bắt đầu:</div>
           <div id="host-room-code" class="room-code-display">----</div>
           <div class="modal-stack">
-            <button id="btn-copy-invite" class="hud-btn">📋 Copy Link Mời Bạn Bè</button>
+            <button id="btn-copy-invite" class="hud-btn">📋 Copy Link Gửi Bạn Bè</button>
             <button id="btn-cancel-room" class="hud-btn secondary">✕ Đóng Phòng</button>
           </div>
         </div>
@@ -431,6 +497,8 @@ class ChibiChessOnlineApp {
 
     this.lobbyScreen = document.getElementById('lobby-screen')!;
     this.gameHud = document.getElementById('game-hud')!;
+    this.createRoomModal = document.getElementById('create-room-modal')!;
+    this.botRoomModal = document.getElementById('bot-room-modal')!;
     this.queueModal = document.getElementById('queue-modal')!;
     this.roomHostModal = document.getElementById('room-host-modal')!;
     this.pauseModal = document.getElementById('pause-modal')!;
@@ -445,10 +513,13 @@ class ChibiChessOnlineApp {
     this.liveCountText = document.getElementById('live-count-text')!;
     this.eloTagText = document.getElementById('elo-tag-text')!;
     this.nickInput = document.getElementById('nick-input') as HTMLInputElement;
+    this.roomNameInput = document.getElementById('room-name-input') as HTMLInputElement;
     this.joinCodeInput = document.getElementById('join-code-input') as HTMLInputElement;
+    this.publicRoomListEl = document.getElementById('public-room-list')!;
     this.skinBarName = document.getElementById('skin-bar-name')!;
     this.skinBarCoins = document.getElementById('skin-bar-coins')!;
     this.hostRoomCodeDisplay = document.getElementById('host-room-code')!;
+    this.hostRoomTitleDisplay = document.getElementById('host-room-title')!;
 
     this.hudRoomTag = document.getElementById('hud-room-tag')!;
     this.chipWhite = document.getElementById('chip-white')!;
@@ -477,6 +548,57 @@ class ChibiChessOnlineApp {
     this.bindUIEvents();
   }
 
+  private renderPublicRoomList(): void {
+    if (this.publicRooms.length === 0) {
+      this.publicRoomListEl.innerHTML = `
+        <div class="room-empty-hint">
+          Chưa có phòng nào đang chờ trên Server.<br/>
+          Bấm <b>➕ TẠO PHÒNG ONLINE</b> đặt tên phòng để bạn bè hoặc người chơi ở máy khác bấm vào đấu ngay!
+        </div>
+      `;
+      return;
+    }
+
+    this.publicRoomListEl.innerHTML = this.publicRooms
+      .map((r) => {
+        const hostSkin = getSkinInfo(r.hostSkin);
+        if (r.status === 'waiting') {
+          return `
+            <div class="room-row-card">
+              <div class="room-row-meta">
+                <div class="room-row-title">🏠 ${escapeHtml(r.roomName)} <span style="color:#facc15;font-size:11px;">#${escapeHtml(r.code)}</span></div>
+                <div class="room-row-sub">Chủ phòng: ${hostSkin.icon} <b>${escapeHtml(r.hostName)}</b> (${r.hostElo} Elo) • 1/2 người</div>
+              </div>
+              <button class="room-join-pill" data-join-code="${escapeHtml(r.code)}">⚔️ Vào Chơi</button>
+            </div>
+          `;
+        }
+        return `
+          <div class="room-row-card playing">
+            <div class="room-row-meta">
+              <div class="room-row-title">🔥 ${escapeHtml(r.roomName)}</div>
+              <div class="room-row-sub">${escapeHtml(r.hostName)} vs ${escapeHtml(r.guestName || 'Kỳ thủ')} • 2/2</div>
+            </div>
+            <span class="room-busy-tag">Đang Đấu</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.publicRoomListEl.querySelectorAll<HTMLButtonElement>('[data-join-code]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const code = btn.dataset.joinCode || '';
+        if (!code) return;
+        if (code === this.activeRoomCode && this.roomHostModal.classList.contains('open')) {
+          this.showToast('Đây là phòng bạn đang mở chờ đối thủ!');
+          return;
+        }
+        this.sound.playSelect();
+        this.net.joinRoom(code, this.getCleanNickname(), this.profile.activeSkin, this.profile.elo);
+      });
+    });
+  }
+
   private bindUIEvents(): void {
     const toggleSound = () => {
       this.sound.enabled = !this.sound.enabled;
@@ -490,6 +612,11 @@ class ChibiChessOnlineApp {
       this.getCleanNickname();
     });
 
+    document.getElementById('btn-refresh-rooms')!.addEventListener('click', () => {
+      this.sound.playSelect();
+      this.net.requestRooms();
+    });
+
     document.getElementById('btn-open-skins')!.addEventListener('click', () => {
       this.sound.playSelect();
       this.renderSkinModal();
@@ -499,19 +626,41 @@ class ChibiChessOnlineApp {
       this.skinModal.classList.remove('open');
     });
 
+    document.getElementById('btn-open-create-room')!.addEventListener('click', () => {
+      this.sound.playSelect();
+      const nick = this.getCleanNickname();
+      if (!this.roomNameInput.value.trim()) {
+        this.roomNameInput.value = `Phòng của ${nick}`;
+      }
+      this.createRoomModal.classList.add('open');
+      this.roomNameInput.focus();
+    });
+
+    document.getElementById('btn-close-create-room')!.addEventListener('click', () => {
+      this.createRoomModal.classList.remove('open');
+    });
+
+    document.getElementById('btn-confirm-create-room')!.addEventListener('click', () => {
+      const nick = this.getCleanNickname();
+      const rName = this.roomNameInput.value.trim() || `Phòng của ${nick}`;
+      this.sound.playSelect();
+      this.net.createRoom(nick, rName, this.profile.activeSkin, this.profile.elo);
+    });
+
+    this.roomNameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        document.getElementById('btn-confirm-create-room')!.click();
+      }
+    });
+
     document.getElementById('btn-quick-match')!.addEventListener('click', () => {
       this.sound.playSelect();
-      this.net.quickMatch(this.getCleanNickname(), this.profile.activeSkin);
+      this.net.quickMatch(this.getCleanNickname(), this.profile.activeSkin, this.profile.elo);
     });
 
     document.getElementById('btn-cancel-queue')!.addEventListener('click', () => {
       this.net.cancelQueue();
       this.queueModal.classList.remove('open');
-    });
-
-    document.getElementById('btn-create-room')!.addEventListener('click', () => {
-      this.sound.playSelect();
-      this.net.createRoom(this.getCleanNickname(), this.profile.activeSkin);
     });
 
     document.getElementById('btn-copy-invite')!.addEventListener('click', async () => {
@@ -526,17 +675,18 @@ class ChibiChessOnlineApp {
 
     document.getElementById('btn-cancel-room')!.addEventListener('click', () => {
       this.net.leaveRoom();
+      this.activeRoomCode = '';
       this.roomHostModal.classList.remove('open');
     });
 
     document.getElementById('btn-join-room')!.addEventListener('click', () => {
       const code = this.joinCodeInput.value.trim().toUpperCase();
       if (code.length < 3) {
-        this.showToast('⚠️ Vui lòng nhập mã phòng 4 ký tự!');
+        this.showToast('⚠️ Vui lòng nhập mã phòng 4 ký tự hoặc bấm trực tiếp vào phòng trên danh sách!');
         return;
       }
       this.sound.playSelect();
-      this.net.joinRoom(code, this.getCleanNickname(), this.profile.activeSkin);
+      this.net.joinRoom(code, this.getCleanNickname(), this.profile.activeSkin, this.profile.elo);
     });
 
     this.joinCodeInput.addEventListener('keydown', (e) => {
@@ -545,9 +695,20 @@ class ChibiChessOnlineApp {
       }
     });
 
-    document.getElementById('btn-practice-ai')!.addEventListener('click', () => {
+    document.getElementById('btn-open-bot-modal')!.addEventListener('click', () => {
       this.sound.playSelect();
-      this.startOfflineAiMatch();
+      this.botRoomModal.classList.add('open');
+    });
+    document.getElementById('btn-close-bot-modal')!.addEventListener('click', () => {
+      this.botRoomModal.classList.remove('open');
+    });
+    this.botRoomModal.querySelectorAll<HTMLButtonElement>('[data-bot-lv]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const lv = Number(btn.dataset.botLv || '2');
+        this.botRoomModal.classList.remove('open');
+        this.sound.playSelect();
+        this.startOfflineAiMatch(lv);
+      });
     });
 
     // HUD Controls
@@ -563,7 +724,7 @@ class ChibiChessOnlineApp {
       if (this.matchKind === 'online') {
         this.net.resign();
       } else {
-        this.finishMatch('loss', 'Bạn đã xin đầu hàng trước AI.');
+        this.finishMatch('loss', 'Bạn đã xin đầu hàng trước Bot AI.');
       }
     });
     document.getElementById('btn-back-lobby')!.addEventListener('click', () => {
@@ -591,10 +752,8 @@ class ChibiChessOnlineApp {
         this.sound.playSelect();
         if (this.matchKind === 'online') {
           this.net.sendEmote(text);
-          this.showToast(`💬 Bạn: ${text}`);
-        } else {
-          this.showToast(`💬 Bạn: ${text}`);
         }
+        this.showToast(`💬 Bạn: ${text}`);
       });
     });
 
@@ -636,7 +795,7 @@ class ChibiChessOnlineApp {
         }
       } else {
         this.resultModal.classList.remove('open');
-        this.startOfflineAiMatch();
+        this.startOfflineAiMatch(this.aiDepth);
       }
     });
 
@@ -797,11 +956,14 @@ class ChibiChessOnlineApp {
   private enterLobby(): void {
     this.stopClocks();
     this.screen = 'lobby';
+    this.activeRoomCode = '';
     this.isBusy = false;
     this.isGameOver = false;
     this.selectedSq = null;
     this.selectedMoves = [];
     this.emotePopover.classList.remove('open');
+    this.createRoomModal.classList.remove('open');
+    this.botRoomModal.classList.remove('open');
     this.queueModal.classList.remove('open');
     this.roomHostModal.classList.remove('open');
     this.resultModal.classList.remove('open');
@@ -810,6 +972,8 @@ class ChibiChessOnlineApp {
 
     this.engine.reset();
     this.refreshLobbyHeader();
+    this.renderPublicRoomList();
+    this.net.requestRooms();
     this.previewLobbyBoard();
     this.sceneCtrl.setMenuMode(true);
 
@@ -819,6 +983,7 @@ class ChibiChessOnlineApp {
 
   // ==================== START MATCHES ====================
   private startOnlineMatch(payload: MatchStartPayload): void {
+    this.createRoomModal.classList.remove('open');
     this.queueModal.classList.remove('open');
     this.roomHostModal.classList.remove('open');
     this.resultModal.classList.remove('open');
@@ -827,6 +992,7 @@ class ChibiChessOnlineApp {
     this.matchKind = 'online';
     this.screen = 'playing';
     this.activeRoomCode = payload.roomCode;
+    this.activeRoomName = payload.roomName || `Phòng ${payload.roomCode}`;
     this.myColor = payload.color;
     this.whiteName = payload.white.name;
     this.blackName = payload.black.name;
@@ -842,7 +1008,7 @@ class ChibiChessOnlineApp {
 
     const wSkin = getSkinInfo(this.whiteSkin);
     const bSkin = getSkinInfo(this.blackSkin);
-    this.hudRoomTag.textContent = `🌐 PHÒNG ${payload.roomCode}`;
+    this.hudRoomTag.textContent = `🌐 ${this.activeRoomName}`;
     this.chipWhiteLabel.textContent = `${wSkin.icon} ${this.whiteName}${this.myColor === 'w' ? ' (Bạn)' : ''}`;
     this.chipBlackLabel.textContent = `${bSkin.icon} ${this.blackName}${this.myColor === 'b' ? ' (Bạn)' : ''}`;
 
@@ -862,18 +1028,20 @@ class ChibiChessOnlineApp {
     this.sound.playSelect();
     this.showToast(
       this.myColor === 'w'
-        ? '⚔️ Trận đấu bắt đầu — Bạn cầm Quân Trắng (đi trước)!'
-        : '⚔️ Trận đấu bắt đầu — Bạn cầm Quân Đen!'
+        ? `⚔️ ${this.activeRoomName}: Bạn cầm Quân Trắng (đi trước)!`
+        : `⚔️ ${this.activeRoomName}: Bạn cầm Quân Đen!`
     );
   }
 
-  private startOfflineAiMatch(): void {
+  private startOfflineAiMatch(level = 2): void {
     this.matchKind = 'ai';
+    this.aiDepth = Math.max(1, Math.min(3, level));
+    this.aiBlunder = level === 1 ? 0.25 : level === 2 ? 0.08 : 0.0;
     this.screen = 'playing';
-    this.activeRoomCode = 'AI';
+    this.activeRoomCode = 'BOT';
     this.myColor = 'w';
     this.whiteName = this.getCleanNickname();
-    this.blackName = 'Máy Chiến Thuật';
+    this.blackName = level === 1 ? 'Bot Tập Sự' : level === 2 ? 'Bot Chiến Thuật' : 'Bot Đại Kiện Tướng';
     this.whiteSkin = this.profile.activeSkin;
     this.blackSkin =
       this.whiteSkin === 'classic'
@@ -888,7 +1056,7 @@ class ChibiChessOnlineApp {
 
     const wSkin = getSkinInfo(this.whiteSkin);
     const bSkin = getSkinInfo(this.blackSkin);
-    this.hudRoomTag.textContent = '🤖 ĐẤU TẬP AI';
+    this.hudRoomTag.textContent = `🤖 ${this.blackName}`;
     this.chipWhiteLabel.textContent = `${wSkin.icon} ${this.whiteName}`;
     this.chipBlackLabel.textContent = `${bSkin.icon} ${this.blackName}`;
 
@@ -942,7 +1110,6 @@ class ChibiChessOnlineApp {
 
   private async applyOpponentOnlineMove(rawMove: ChessMove, promoChoice: PieceType): Promise<void> {
     if (this.screen !== 'playing' || this.isGameOver) return;
-    // Validate against legal moves at `rawMove.from`
     const legal = this.engine
       .getLegalMoves(this.engine.turn)
       .filter((m) => m.from.r === rawMove.from.r && m.from.c === rawMove.from.c);
@@ -1004,9 +1171,9 @@ class ChibiChessOnlineApp {
 
     if (this.matchKind === 'ai' && this.engine.turn === 'b' && !this.isGameOver) {
       this.isBusy = true;
-      this.statusPill.textContent = '🤖 Máy đang tính nước đi...';
+      this.statusPill.textContent = `🤖 ${this.blackName} đang tính nước đi...`;
       await new Promise((r) => setTimeout(r, 260));
-      const aiMove = this.engine.getBestAIMove(2, 'b', 0.08);
+      const aiMove = this.engine.getBestAIMove(this.aiDepth, 'b', this.aiBlunder);
       if (aiMove) {
         await this.executeChosenMove(aiMove, 'q');
       } else {
@@ -1070,7 +1237,8 @@ class ChibiChessOnlineApp {
       }
       this.profile.elo = Math.max(800, this.profile.elo + eloDelta);
     } else {
-      coinGain = outcome === 'win' ? ONLINE_REWARDS.aiWin : 15;
+      const bonusByLv = this.aiDepth === 1 ? 30 : this.aiDepth === 2 ? 45 : 70;
+      coinGain = outcome === 'win' ? bonusByLv : 15;
     }
 
     this.profile.coins += coinGain;
@@ -1108,7 +1276,7 @@ class ChibiChessOnlineApp {
     `;
 
     this.rematchVoted = false;
-    this.btnRematch.textContent = this.matchKind === 'online' ? '⚔️ Tái Đấu (Đổi Màu Quân)' : '⚔️ Đấu Lại Với Máy';
+    this.btnRematch.textContent = this.matchKind === 'online' ? '⚔️ Tái Đấu (Đổi Màu Quân)' : '⚔️ Đấu Lại Với Bot';
     this.resultModal.classList.add('open');
   }
 

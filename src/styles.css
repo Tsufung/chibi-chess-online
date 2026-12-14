@@ -1307,3 +1307,121 @@ body {
 .floating-toast.show {
   display: block;
 }
+
+
+/* ==================== LIVE PUBLIC ROOM BROWSER (2 DEVICES / 2 IPS) ==================== */
+.room-browser-box {
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 13px;
+  padding: 10px 11px;
+  margin-bottom: 11px;
+}
+
+.room-browser-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #38bdf8;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.room-refresh-btn {
+  background: rgba(30, 41, 59, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  color: #e2e8f0;
+  border-radius: 7px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.room-refresh-btn:hover {
+  border-color: var(--gold);
+  color: #ffffff;
+}
+
+.room-list-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.room-empty-hint {
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+  padding: 14px 10px;
+  line-height: 1.45;
+  background: rgba(2, 6, 23, 0.45);
+  border-radius: 9px;
+}
+
+.room-row-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(245, 197, 66, 0.35);
+}
+
+.room-row-card.playing {
+  border-color: rgba(148, 163, 184, 0.22);
+  opacity: 0.82;
+}
+
+.room-row-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.room-row-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.room-row-sub {
+  font-size: 11px;
+  color: #cbd5e1;
+  margin-top: 2px;
+}
+
+.room-join-pill {
+  flex-shrink: 0;
+  background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+  color: #052e16;
+  border: none;
+  border-radius: 9px;
+  padding: 7px 12px;
+  font-size: 12px;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.room-join-pill:hover {
+  filter: brightness(1.08);
+}
+
+.room-busy-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 800;
+  color: #fb923c;
+  background: rgba(251, 146, 60, 0.14);
+  padding: 4px 8px;
+  border-radius: 999px;
+}
